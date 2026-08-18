@@ -70,6 +70,11 @@ const IMPORT_REGISTRY_SCOPE = {
   stateKey: 'paperclip-github-plugin-import-registry'
 };
 
+const COMMENT_MIRROR_REGISTRY_SCOPE = {
+  scopeKind: 'instance' as const,
+  stateKey: 'paperclip-github-plugin-comment-mirror-registry'
+};
+
 const REMOTE_ACTION_REGISTRY_SCOPE = {
   scopeKind: 'instance' as const,
   stateKey: 'paperclip-github-plugin-remote-action-registry'
@@ -605,6 +610,8 @@ interface GitHubSyncConfig {
   paperclipBoardApiTokenRefs?: PaperclipBoardApiTokenRefs;
   paperclipBoardApiTokensByCompanyId?: PaperclipBoardApiTokensByCompanyId;
   paperclipApiBaseUrl?: string;
+  mirrorIssueCommentsToGitHub?: boolean;
+  mirrorIssueCommentsToGitHubByCompanyId?: Record<string, boolean>;
 }
 
 type CompanyActivityMetricName =
@@ -5465,6 +5472,8 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const paperclipBoardApiTokenRefs = normalizePaperclipBoardApiTokenRefs(record.paperclipBoardApiTokenRefs);
   const paperclipBoardApiTokensByCompanyId = normalizePaperclipBoardApiTokensByCompanyId(record.paperclipBoardApiTokensByCompanyId);
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
+  const mirrorIssueCommentsToGitHub = typeof record.mirrorIssueCommentsToGitHub === 'boolean' ? record.mirrorIssueCommentsToGitHub : undefined;
+  const mirrorIssueCommentsToGitHubByCompanyId = normalizeBooleanByCompanyId(record.mirrorIssueCommentsToGitHubByCompanyId);
 
   return {
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
@@ -5473,8 +5482,22 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubTokensByCompanyId ? { githubTokensByCompanyId } : {}),
     ...(paperclipBoardApiTokenRefs ? { paperclipBoardApiTokenRefs } : {}),
     ...(paperclipBoardApiTokensByCompanyId ? { paperclipBoardApiTokensByCompanyId } : {}),
-    ...(paperclipApiBaseUrl ? { paperclipApiBaseUrl } : {})
+    ...(paperclipApiBaseUrl ? { paperclipApiBaseUrl } : {}),
+    ...(mirrorIssueCommentsToGitHub === undefined ? {} : { mirrorIssueCommentsToGitHub }),
+    ...(mirrorIssueCommentsToGitHubByCompanyId ? { mirrorIssueCommentsToGitHubByCompanyId } : {})
   };
+}
+
+function normalizeBooleanByCompanyId(value: unknown): Record<string, boolean> | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter((entry): entry is [string, boolean] => entry[0].trim().length > 0 && typeof entry[1] === 'boolean')
+    .map(([companyId, enabled]) => [companyId.trim(), enabled] as const);
+
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function normalizeGitHubToken(value: unknown): string | undefined {
@@ -15963,6 +15986,279 @@ async function getResolvedConfig(ctx: PluginSetupContext): Promise<GitHubSyncCon
   };
 }
 
+const COMMENT_MIRROR_MARKER_PREFIX = '<!-- paperclip-github-plugin:comment-mirror:';
+const COMMENT_MIRROR_REGISTRY_MAX_ENTRIES = 5000;
+
+interface CommentMirrorRegistryEntry {
+  paperclipCommentId: string;
+  paperclipIssueId: string;
+  companyId: string;
+  repositoryUrl: string;
+  githubIssueNumber: number;
+  githubCommentId?: number;
+  githubCommentUrl?: string;
+  mirroredAt: string;
+}
+
+interface CommentMirrorRegistryState {
+  enabledAtByCompanyId: Record<string, string>;
+  entries: CommentMirrorRegistryEntry[];
+}
+
+function normalizeCommentMirrorRegistry(value: unknown): CommentMirrorRegistryState {
+  if (!value || typeof value !== 'object') {
+    return { enabledAtByCompanyId: {}, entries: [] };
+  }
+
+  const record = value as Record<string, unknown>;
+  const enabledAtByCompanyId: Record<string, string> = {};
+  if (record.enabledAtByCompanyId && typeof record.enabledAtByCompanyId === 'object') {
+    for (const [companyId, enabledAt] of Object.entries(record.enabledAtByCompanyId as Record<string, unknown>)) {
+      if (companyId.trim() && typeof enabledAt === 'string' && enabledAt.trim()) {
+        enabledAtByCompanyId[companyId.trim()] = enabledAt;
+      }
+    }
+  }
+
+  const entries: CommentMirrorRegistryEntry[] = [];
+  if (Array.isArray(record.entries)) {
+    for (const entry of record.entries) {
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      const candidate = entry as Record<string, unknown>;
+      if (
+        typeof candidate.paperclipCommentId === 'string' && candidate.paperclipCommentId.trim()
+        && typeof candidate.paperclipIssueId === 'string'
+        && typeof candidate.companyId === 'string'
+        && typeof candidate.repositoryUrl === 'string'
+        && typeof candidate.githubIssueNumber === 'number'
+        && typeof candidate.mirroredAt === 'string'
+      ) {
+        entries.push({
+          paperclipCommentId: candidate.paperclipCommentId,
+          paperclipIssueId: candidate.paperclipIssueId,
+          companyId: candidate.companyId,
+          repositoryUrl: candidate.repositoryUrl,
+          githubIssueNumber: candidate.githubIssueNumber,
+          ...(typeof candidate.githubCommentId === 'number' ? { githubCommentId: candidate.githubCommentId } : {}),
+          ...(typeof candidate.githubCommentUrl === 'string' ? { githubCommentUrl: candidate.githubCommentUrl } : {}),
+          mirroredAt: candidate.mirroredAt
+        });
+      }
+    }
+  }
+
+  return { enabledAtByCompanyId, entries };
+}
+
+function isCommentMirrorEnabledForCompany(config: GitHubSyncConfig, companyId: string | undefined): boolean {
+  const normalizedCompanyId = normalizeCompanyId(companyId);
+  if (normalizedCompanyId) {
+    const scoped = config.mirrorIssueCommentsToGitHubByCompanyId?.[normalizedCompanyId];
+    if (typeof scoped === 'boolean') {
+      return scoped;
+    }
+  }
+  return config.mirrorIssueCommentsToGitHub === true;
+}
+
+async function listCommentAnnotationCommentIds(
+  ctx: PluginSetupContext,
+  paperclipIssueId: string
+): Promise<Set<string>> {
+  const commentIds = new Set<string>();
+
+  for (let offset = 0; ; ) {
+    const page = await ctx.entities.list({
+      entityType: COMMENT_ANNOTATION_ENTITY_TYPE,
+      scopeKind: 'issue',
+      scopeId: paperclipIssueId,
+      limit: PAPERCLIP_LABEL_PAGE_SIZE,
+      offset
+    });
+
+    if (page.length === 0) {
+      break;
+    }
+
+    for (const entry of page) {
+      const externalId =
+        'externalId' in entry && typeof (entry as { externalId?: unknown }).externalId === 'string'
+          ? (entry as { externalId?: string }).externalId
+          : undefined;
+      if (externalId?.trim()) {
+        commentIds.add(externalId.trim());
+      }
+    }
+
+    if (page.length < PAPERCLIP_LABEL_PAGE_SIZE) {
+      break;
+    }
+
+    offset += page.length;
+  }
+
+  return commentIds;
+}
+
+function buildMirroredCommentBody(comment: IssueComment, authorLabel: string): string {
+  const trimmedBody = comment.body.trim();
+  return [
+    trimmedBody,
+    '',
+    `${COMMENT_MIRROR_MARKER_PREFIX}${comment.id} -->`,
+    `<sub>💬 Mirrored from a Paperclip comment by ${authorLabel}.</sub>`
+  ].join('\n');
+}
+
+async function runCommentMirrorPass(ctx: PluginSetupContext): Promise<void> {
+  const config = await getResolvedConfig(ctx);
+  const anyCompanyEnabled =
+    config.mirrorIssueCommentsToGitHub === true
+    || Object.values(config.mirrorIssueCommentsToGitHubByCompanyId ?? {}).some((enabled) => enabled === true);
+  if (!anyCompanyEnabled) {
+    return;
+  }
+
+  const registry = normalizeCommentMirrorRegistry(await ctx.state.get(COMMENT_MIRROR_REGISTRY_SCOPE));
+  const mirroredCommentIds = new Set(registry.entries.map((entry) => entry.paperclipCommentId));
+  const nowIso = new Date().toISOString();
+  const links = await listGitHubIssueLinkRecords(ctx);
+  const octokitByCompanyId = new Map<string, Octokit>();
+  const agentLabelCache = new Map<string, string>();
+  let registryDirty = false;
+
+  for (const link of links) {
+    const companyId = normalizeCompanyId(link.data.companyId);
+    if (!companyId || !isCommentMirrorEnabledForCompany(config, companyId)) {
+      continue;
+    }
+
+    let enabledAt = registry.enabledAtByCompanyId[companyId];
+    if (!enabledAt) {
+      // First pass for this company: baseline so pre-existing comments are not replayed.
+      enabledAt = nowIso;
+      registry.enabledAtByCompanyId[companyId] = enabledAt;
+      registryDirty = true;
+    }
+    const enabledAtMs = coerceDate(enabledAt).getTime();
+
+    const repository = parseRepositoryReference(link.data.repositoryUrl);
+    if (!repository || !Number.isInteger(link.data.githubIssueNumber) || link.data.githubIssueNumber <= 0) {
+      continue;
+    }
+
+    let comments: IssueComment[];
+    try {
+      comments = await ctx.issues.listComments(link.paperclipIssueId, companyId);
+    } catch (error) {
+      ctx.logger.warn('Comment mirror: failed to list Paperclip comments.', {
+        paperclipIssueId: link.paperclipIssueId,
+        error: getErrorMessage(error)
+      });
+      continue;
+    }
+
+    const candidates = comments
+      .filter((comment) =>
+        !mirroredCommentIds.has(comment.id)
+        && !comment.deletedAt
+        && typeof comment.body === 'string'
+        && comment.body.trim().length > 0
+        && !comment.body.includes(COMMENT_MIRROR_MARKER_PREFIX)
+        && coerceDate(comment.createdAt).getTime() >= enabledAtMs
+      )
+      .sort((left, right) => coerceDate(left.createdAt).getTime() - coerceDate(right.createdAt).getTime());
+    if (candidates.length === 0) {
+      continue;
+    }
+
+    // Comments the plugin itself created (e.g. status transition comments) carry a
+    // comment annotation entity; skip them so plugin output is not echoed to GitHub.
+    let annotatedCommentIds: Set<string>;
+    try {
+      annotatedCommentIds = await listCommentAnnotationCommentIds(ctx, link.paperclipIssueId);
+    } catch {
+      annotatedCommentIds = new Set();
+    }
+    const toMirror = candidates.filter((comment) => !annotatedCommentIds.has(comment.id));
+    if (toMirror.length === 0) {
+      continue;
+    }
+
+    let octokit = octokitByCompanyId.get(companyId);
+    if (!octokit) {
+      try {
+        octokit = await createGitHubToolOctokit(ctx, companyId);
+      } catch (error) {
+        ctx.logger.warn('Comment mirror: no usable GitHub token for company.', {
+          companyId,
+          error: getErrorMessage(error)
+        });
+        continue;
+      }
+      octokitByCompanyId.set(companyId, octokit);
+    }
+
+    for (const comment of toMirror) {
+      let authorLabel = 'a Paperclip user';
+      if (comment.authorType === 'agent' && comment.authorAgentId) {
+        const cached = agentLabelCache.get(comment.authorAgentId);
+        if (cached) {
+          authorLabel = cached;
+        } else {
+          try {
+            const agents = await resolvePaperclipIssueDrawerAgents(ctx, companyId, [comment.authorAgentId]);
+            authorLabel = agents.get(comment.authorAgentId)?.name ?? 'a Paperclip agent';
+          } catch {
+            authorLabel = 'a Paperclip agent';
+          }
+          agentLabelCache.set(comment.authorAgentId, authorLabel);
+        }
+      }
+
+      try {
+        const response = await octokit.rest.issues.createComment({
+          owner: repository.owner,
+          repo: repository.repo,
+          issue_number: link.data.githubIssueNumber,
+          body: buildMirroredCommentBody(comment, authorLabel),
+          headers: {
+            'X-GitHub-Api-Version': GITHUB_API_VERSION
+          }
+        });
+        registry.entries.push({
+          paperclipCommentId: comment.id,
+          paperclipIssueId: link.paperclipIssueId,
+          companyId,
+          repositoryUrl: repository.url,
+          githubIssueNumber: link.data.githubIssueNumber,
+          ...(typeof response.data.id === 'number' ? { githubCommentId: response.data.id } : {}),
+          ...(response.data.html_url ? { githubCommentUrl: response.data.html_url } : {}),
+          mirroredAt: new Date().toISOString()
+        });
+        mirroredCommentIds.add(comment.id);
+        registryDirty = true;
+      } catch (error) {
+        ctx.logger.warn('Comment mirror: failed to post GitHub comment.', {
+          paperclipIssueId: link.paperclipIssueId,
+          repositoryUrl: repository.url,
+          githubIssueNumber: link.data.githubIssueNumber,
+          error: getErrorMessage(error)
+        });
+      }
+    }
+  }
+
+  if (registryDirty) {
+    if (registry.entries.length > COMMENT_MIRROR_REGISTRY_MAX_ENTRIES) {
+      registry.entries = registry.entries.slice(registry.entries.length - COMMENT_MIRROR_REGISTRY_MAX_ENTRIES);
+    }
+    await ctx.state.set(COMMENT_MIRROR_REGISTRY_SCOPE, registry);
+  }
+}
+
 function getConfiguredGithubTokenSource(
   settings: Pick<GitHubSyncSettings, 'githubTokenRefs' | 'githubTokenRef'> | null | undefined,
   config: GitHubSyncConfig,
@@ -24427,30 +24723,40 @@ const plugin = definePlugin({
     registerGitHubAgentTools(ctx);
 
     ctx.jobs.register('sync.github-issues', async (job) => {
-      const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
-      const trigger = job.trigger === 'retry' ? 'retry' : 'schedule';
-      const scheduledTargets = await listScheduledSyncTargets(ctx, settings);
+      try {
+        const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
+        const trigger = job.trigger === 'retry' ? 'retry' : 'schedule';
+        const scheduledTargets = await listScheduledSyncTargets(ctx, settings);
 
-      if (scheduledTargets.length === 0) {
-        const reconciledSettings = await reconcileOrphanedRunningSyncState(ctx);
-        if (job.trigger === 'schedule' && !shouldRunScheduledSync(reconciledSettings, job.scheduledAt)) {
+        if (scheduledTargets.length === 0) {
+          const reconciledSettings = await reconcileOrphanedRunningSyncState(ctx);
+          if (job.trigger === 'schedule' && !shouldRunScheduledSync(reconciledSettings, job.scheduledAt)) {
+            return;
+          }
+
+          await startSync(ctx, trigger, { awaitCompletion: true });
           return;
         }
 
-        await startSync(ctx, trigger, { awaitCompletion: true });
-        return;
-      }
+        for (const target of scheduledTargets) {
+          const scopedSettings = await reconcileOrphanedRunningSyncState(ctx, target?.companyId);
+          if (job.trigger === 'schedule' && !shouldRunScheduledSync(scopedSettings, job.scheduledAt)) {
+            continue;
+          }
 
-      for (const target of scheduledTargets) {
-        const scopedSettings = await reconcileOrphanedRunningSyncState(ctx, target?.companyId);
-        if (job.trigger === 'schedule' && !shouldRunScheduledSync(scopedSettings, job.scheduledAt)) {
-          continue;
+          await startSync(ctx, trigger, {
+            awaitCompletion: true,
+            ...(target ? { target } : {})
+          });
         }
-
-        await startSync(ctx, trigger, {
-          awaitCompletion: true,
-          ...(target ? { target } : {})
-        });
+      } finally {
+        // Mirror runs on every tick (not only full syncs) so Paperclip comments reach
+        // GitHub within a schedule tick; it gates itself on the config flag.
+        try {
+          await runCommentMirrorPass(ctx);
+        } catch (error) {
+          ctx.logger.warn('Comment mirror pass failed.', { error: getErrorMessage(error) });
+        }
       }
     });
   },

@@ -71,6 +71,20 @@ export const manifest: PaperclipPluginManifestV1 = {
       paperclipApiBaseUrl: {
         type: 'string',
         title: 'Trusted Paperclip API Origin'
+      },
+      mirrorIssueCommentsToGitHub: {
+        type: 'boolean',
+        title: 'Mirror Paperclip Issue Comments to GitHub',
+        description:
+          'When enabled, comments written on Paperclip issues that are linked to GitHub issues are posted to the linked GitHub issue. Disabled by default.',
+        default: false
+      },
+      mirrorIssueCommentsToGitHubByCompanyId: {
+        type: 'object',
+        title: 'Mirror Paperclip Issue Comments to GitHub (per company)',
+        additionalProperties: {
+          type: 'boolean'
+        }
       }
     }
   },
