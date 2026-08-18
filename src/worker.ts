@@ -10088,6 +10088,14 @@ async function listTrustedGitHubCommentRecords(params: {
       continue;
     }
 
+    // Bot-authored comments never count as trusted wake triggers. When the
+    // sync identity (a GitHub App bot) authored the issue, the original-poster
+    // rule would otherwise treat every agent/bot reply as trusted and each
+    // wake's own output would schedule the next wake — a self-sustaining loop.
+    if (authorLogin.endsWith('[bot]')) {
+      continue;
+    }
+
     if (originalPosterLogin && authorLogin === originalPosterLogin) {
       trusted.push(comment);
       continue;
