@@ -5729,13 +5729,39 @@ async function clearExternalCompanyPaperclipBoardApiTokenFallback(
   }
 }
 
+/**
+ * Resolve a plugin secret across host generations: newer hosts require a
+ * `{ type: 'secret_ref', secretId }` reference (and use the companyId to scope
+ * proactive calls), while older hosts accept only the bare secret id string.
+ */
+async function resolvePluginSecretValue(
+  ctx: PluginSetupContext,
+  secretRef: string,
+  companyId?: string
+): Promise<string> {
+  const resolveSecret = ctx.secrets.resolve.bind(ctx.secrets) as (
+    ref: unknown,
+    options?: { companyId?: string }
+  ) => Promise<string>;
+  const normalizedCompanyId = normalizeCompanyId(companyId);
+  const options = normalizedCompanyId ? { companyId: normalizedCompanyId } : undefined;
+  try {
+    return await resolveSecret(secretRef, options);
+  } catch (error) {
+    if (getErrorMessage(error).includes('Invalid secret reference')) {
+      return await resolveSecret({ type: 'secret_ref', secretId: secretRef }, options);
+    }
+    throw error;
+  }
+}
+
 async function shouldSeedExternalPaperclipBoardTokenFallback(
   ctx: PluginSetupContext,
   companyId: string,
   secretRef: string
 ): Promise<boolean> {
   try {
-    return !(await ctx.secrets.resolve(secretRef)).trim();
+    return !(await resolvePluginSecretValue(ctx, secretRef, companyId)).trim();
   } catch (error) {
     ctx.logger.warn('Unable to resolve the saved Paperclip board API token while checking worker fallback necessity.', {
       companyId,
@@ -15974,9 +16000,73 @@ async function synchronizePaperclipPullRequestIssueStatuses(
   };
 }
 
-async function getResolvedConfig(ctx: PluginSetupContext): Promise<GitHubSyncConfig> {
+function mergeSavedConfigRecords(
+  target: Record<string, unknown>,
+  source: unknown
+): Record<string, unknown> {
+  if (!source || typeof source !== 'object') {
+    return target;
+  }
+
+  for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
+    const existing = target[key];
+    if (
+      existing && typeof existing === 'object' && !Array.isArray(existing)
+      && value && typeof value === 'object' && !Array.isArray(value)
+    ) {
+      target[key] = { ...(existing as Record<string, unknown>), ...(value as Record<string, unknown>) };
+    } else if (value !== undefined) {
+      target[key] = value;
+    }
+  }
+
+  return target;
+}
+
+// The host accepts an explicit companyId on config.get() (required outside
+// host-scoped invocations); plugin-sdk typings lag behind that signature.
+type CompanyScopedConfigGet = (companyId?: string) => Promise<Record<string, unknown>>;
+
+async function readSavedConfig(ctx: PluginSetupContext, companyId?: string): Promise<unknown> {
+  const getConfig = ctx.config.get.bind(ctx.config) as CompanyScopedConfigGet;
+  try {
+    return await getConfig(companyId);
+  } catch {
+    // Outside a host-scoped invocation (e.g. a scheduled job tick) the host
+    // cannot derive a company for `config.get()`. Fall back to reading the
+    // config of every company referenced by the persisted settings mappings
+    // and merging them; per-company keyed maps make this merge lossless.
+    if (companyId) {
+      return {};
+    }
+
+    try {
+      const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
+      const companyIds = [
+        ...new Set(
+          settings.mappings
+            .map((mapping) => normalizeCompanyId(mapping.companyId))
+            .filter((value): value is string => Boolean(value))
+        )
+      ];
+      const merged: Record<string, unknown> = {};
+      for (const candidateCompanyId of companyIds) {
+        try {
+          mergeSavedConfigRecords(merged, await getConfig(candidateCompanyId));
+        } catch {
+          // A company without readable config contributes nothing.
+        }
+      }
+      return merged;
+    } catch {
+      return {};
+    }
+  }
+}
+
+async function getResolvedConfig(ctx: PluginSetupContext, companyId?: string): Promise<GitHubSyncConfig> {
   const [savedConfig, externalConfig] = await Promise.all([
-    ctx.config.get(),
+    readSavedConfig(ctx, companyId),
     readExternalConfig(ctx)
   ]);
 
@@ -16466,7 +16556,7 @@ async function resolvePaperclipApiAuthTokens(
     }
 
     try {
-      const token = (await ctx.secrets.resolve(secretRef)).trim();
+      const token = (await resolvePluginSecretValue(ctx, secretRef, companyId)).trim();
       if (token) {
         tokensByCompanyId.set(companyId, token);
       }
@@ -16505,7 +16595,7 @@ async function resolveGithubToken(
   const configuredTokenSource = getConfiguredGithubTokenSource(settings, config, options.companyId);
   if (configuredTokenSource.secretRef) {
     try {
-      const token = (await ctx.secrets.resolve(configuredTokenSource.secretRef)).trim();
+      const token = (await resolvePluginSecretValue(ctx, configuredTokenSource.secretRef, options.companyId)).trim();
       if (token) {
         return token;
       }
@@ -24572,7 +24662,7 @@ const plugin = definePlugin({
       }
 
       try {
-        const resolvedToken = (await ctx.secrets.resolve(githubTokenRef)).trim();
+        const resolvedToken = (await resolvePluginSecretValue(ctx, githubTokenRef, companyId)).trim();
         if (resolvedToken) {
           return {
             secretResolvable: true,

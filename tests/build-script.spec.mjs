@@ -7,7 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const RELEASE_UNDER_TEST = '2026.626.0';
+const RELEASE_UNDER_TEST = '2026.817.0';
 const PNPM_ACTION_SETUP_SHA_PATTERN = '[0-9a-f]{40}';
 
 test('build script reports missing local dependencies clearly when node_modules is absent', async () => {
@@ -69,10 +69,10 @@ test('GitHub workflows let packageManager select the pnpm version', async () => 
   assert.doesNotMatch(ciWorkflow, /pnpm\/action-setup@[\s\S]*?with:[\s\S]*?\n\s*version:\s/);
   assert.doesNotMatch(releaseWorkflow, /pnpm\/action-setup@[\s\S]*?with:[\s\S]*?\n\s*version:\s/);
   assert.match(pnpmWorkspace, /^allowBuilds:\n  esbuild: true\n/);
-  assert.match(pnpmWorkspace, /minimumReleaseAgeExclude:\n  - '@paperclipai\/plugin-sdk@2026\.626\.0'\n  - '@paperclipai\/shared@2026\.626\.0'\n?$/);
+  assert.match(pnpmWorkspace, /minimumReleaseAgeExclude:\n  - '@paperclipai\/plugin-sdk@2026\.817\.0'\n  - '@paperclipai\/shared@2026\.817\.0'\n?$/);
 });
 
-test('documents and enforces the Paperclip 2026.626 GitHub Sync adoption boundary', async () => {
+test('documents and enforces the Paperclip 2026.817 GitHub Sync adoption boundary', async () => {
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   const spec = await readFile(new URL('../SPEC.md', import.meta.url), 'utf8');
   const manifestSource = await readFile(new URL('../src/manifest.ts', import.meta.url), 'utf8');

@@ -27904,7 +27904,7 @@ test('sync.runNow falls back to the saved githubTokenRef when config has not pro
 
   let resolvedSecretRef: string | null = null;
   harness.ctx.secrets.resolve = async (secretRef) => {
-    resolvedSecretRef = secretRef;
+    resolvedSecretRef = typeof secretRef === 'string' ? secretRef : secretRef.secretId;
     return 'github-token';
   };
 
