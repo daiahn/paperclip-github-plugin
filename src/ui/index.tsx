@@ -5841,7 +5841,7 @@ async function fetchPluginDataResult<T>(params: {
   return response.data;
 }
 
-async function syncTrustedPaperclipApiBaseUrl(pluginId: string | null): Promise<string | undefined> {
+async function syncTrustedPaperclipApiBaseUrl(pluginId: string | null, companyId?: string): Promise<string | undefined> {
   const resolvedPluginId = await resolveCurrentPluginId(pluginId);
   if (!resolvedPluginId) {
     throw new Error(
@@ -5849,7 +5849,16 @@ async function syncTrustedPaperclipApiBaseUrl(pluginId: string | null): Promise<
     );
   }
 
-  const currentConfigResponse = await fetchJson<PluginConfigResponse | null>(`/api/plugins/${resolvedPluginId}/config`);
+  const configQuery = companyId?.trim() ? `?companyId=${encodeURIComponent(companyId.trim())}` : '';
+  let currentConfigResponse: PluginConfigResponse | null;
+  try {
+    currentConfigResponse = await fetchJson<PluginConfigResponse | null>(`/api/plugins/${resolvedPluginId}/config${configQuery}`);
+  } catch {
+    // Hosts that scope plugin config per company reject the read without a
+    // companyId. The trusted origin is an optimization for the action body;
+    // the worker still resolves it from config/settings, so degrade quietly.
+    return undefined;
+  }
   const currentConfig = normalizePluginConfig(currentConfigResponse?.configJson);
   const paperclipApiBaseUrl = resolvePaperclipApiBaseUrlForPluginAction(currentConfig, getPaperclipApiBrowserOrigin());
   if (!paperclipApiBaseUrl) {
@@ -12304,7 +12313,7 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
         throw new Error(syncSetupMessage);
       }
 
-      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation);
+      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation, hostContext.companyId ?? undefined);
       const result = await runSyncNow({
         waitForCompletion: true,
         ...(hostContext.companyId ? { companyId: hostContext.companyId } : {}),
@@ -13457,7 +13466,7 @@ export function GitHubSyncDashboardWidget(): React.JSX.Element {
         throw new Error(syncSetupMessage);
       }
 
-      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation);
+      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation, hostContext.companyId ?? undefined);
       const result = await runSyncNow({
         waitForCompletion: true,
         ...(hostContext.companyId ? { companyId: hostContext.companyId } : {}),
@@ -14461,7 +14470,7 @@ function useGitHubSyncButtonController(props: {
       }
 
       setRunningSync(true);
-      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation);
+      const trustedPaperclipApiBaseUrl = await syncTrustedPaperclipApiBaseUrl(pluginIdFromLocation, props.companyId ?? undefined);
       const result = await runSyncNow({
         waitForCompletion: true,
         ...(props.companyId ? { companyId: props.companyId } : {}),

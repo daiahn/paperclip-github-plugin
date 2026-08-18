@@ -16027,9 +16027,17 @@ function mergeSavedConfigRecords(
 // host-scoped invocations); plugin-sdk typings lag behind that signature.
 type CompanyScopedConfigGet = (companyId?: string) => Promise<Record<string, unknown>>;
 
+// Once a scope-less config.get is denied (jobs/timers on hosts that scope
+// plugin config per company), skip the doomed bare attempt on later reads —
+// each one logs a host handler error even though the fallback recovers.
+let bareConfigGetUnavailable = false;
+
 async function readSavedConfig(ctx: PluginSetupContext, companyId?: string): Promise<unknown> {
   const getConfig = ctx.config.get.bind(ctx.config) as CompanyScopedConfigGet;
   try {
+    if (!companyId && bareConfigGetUnavailable) {
+      throw new Error('config.get without company context is unavailable on this host');
+    }
     return await getConfig(companyId);
   } catch {
     // Outside a host-scoped invocation (e.g. a scheduled job tick) the host
@@ -16039,6 +16047,7 @@ async function readSavedConfig(ctx: PluginSetupContext, companyId?: string): Pro
     if (companyId) {
       return {};
     }
+    bareConfigGetUnavailable = true;
 
     try {
       const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
