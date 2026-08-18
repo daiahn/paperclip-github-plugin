@@ -1209,6 +1209,7 @@ interface GitHubPullRequestCommentCountRecord extends GitHubPullRequestReference
 
 interface GitHubTrustedPullRequestCommentSource extends GitHubPullRequestReference {
   kind: 'top_level' | 'review';
+  trustedComments?: GitHubIssueCommentRecord[];
 }
 
 function canonicalizeGitHubPullRequestCommentCounts(
@@ -8962,6 +8963,45 @@ function buildStatusTransitionCommentAnnotation(params: StatusTransitionCommentA
   };
 }
 
+const TRUSTED_COMMENT_CONTEXT_MAX_ENTRIES = 5;
+const TRUSTED_COMMENT_CONTEXT_EXCERPT_CHARS = 240;
+
+/**
+ * Render new trusted GitHub comments as context lines for the Paperclip
+ * transition comment, so the woken agent (and any human reading the issue)
+ * sees who said what and where without leaving Paperclip. GitHub stays the
+ * source of truth — these are excerpts with deep links, not a comment sync.
+ */
+function buildTrustedCommentContextLines(params: {
+  issueComments?: GitHubIssueCommentRecord[];
+  pullRequestSources?: GitHubTrustedPullRequestCommentSource[];
+}): string[] {
+  const lines: string[] = [];
+  const push = (comment: GitHubIssueCommentRecord, origin: string) => {
+    if (lines.length >= TRUSTED_COMMENT_CONTEXT_MAX_ENTRIES) return;
+    const body = comment.body ?? '';
+    // Never re-surface our own mirrored Paperclip comments (echo prevention).
+    if (body.includes(COMMENT_MIRROR_MARKER_PREFIX)) return;
+    const flattened = body.replace(/\s+/g, ' ').trim();
+    if (!flattened) return;
+    const excerpt = flattened.length > TRUSTED_COMMENT_CONTEXT_EXCERPT_CHARS
+      ? `${flattened.slice(0, TRUSTED_COMMENT_CONTEXT_EXCERPT_CHARS)}…`
+      : flattened;
+    const author = comment.authorLogin ? `@${comment.authorLogin}` : 'an unknown author';
+    const link = comment.url ? ` — ${comment.url}` : '';
+    lines.push(`- ${author} on ${origin}: “${excerpt}”${link}`);
+  };
+  for (const comment of params.issueComments ?? []) {
+    push(comment, 'the GitHub issue');
+  }
+  for (const source of params.pullRequestSources ?? []) {
+    for (const comment of source.trustedComments ?? []) {
+      push(comment, `PR #${source.number}${source.kind === 'review' ? ' (review thread)' : ''}`);
+    }
+  }
+  return lines;
+}
+
 function buildPaperclipIssueStatusTransitionComment(params: {
   previousStatus: PaperclipIssueStatus;
   nextStatus: PaperclipIssueStatus;
@@ -8969,6 +9009,8 @@ function buildPaperclipIssueStatusTransitionComment(params: {
   snapshot: GitHubIssueStatusSnapshot;
   hasTrustedNewComment?: boolean;
   maintainerAuthoredImportedIssue?: boolean;
+  trustedNewIssueComments?: GitHubIssueCommentRecord[];
+  trustedNewPullRequestCommentSources?: GitHubTrustedPullRequestCommentSource[];
 }): {
   body: string;
   annotation: StoredStatusTransitionCommentAnnotation;
@@ -8986,9 +9028,18 @@ function buildPaperclipIssueStatusTransitionComment(params: {
     hasTrustedNewComment,
     maintainerAuthoredImportedIssue
   });
+  const contextLines = hasTrustedNewComment
+    ? buildTrustedCommentContextLines({
+        issueComments: params.trustedNewIssueComments,
+        pullRequestSources: params.trustedNewPullRequestCommentSources
+      })
+    : [];
+  const baseBody = `GitHub Sync updated the status from \`${formatPaperclipIssueStatus(previousStatus)}\` to \`${formatPaperclipIssueStatus(nextStatus)}\` because ${reason}.`;
 
   return {
-    body: `GitHub Sync updated the status from \`${formatPaperclipIssueStatus(previousStatus)}\` to \`${formatPaperclipIssueStatus(nextStatus)}\` because ${reason}.`,
+    body: contextLines.length > 0
+      ? `${baseBody}\n\nNew trusted GitHub comment(s):\n${contextLines.join('\n')}`
+      : baseBody,
     annotation: buildStatusTransitionCommentAnnotation({
       repository,
       snapshot,
@@ -10020,15 +10071,16 @@ async function listNewGitHubPullRequestReviewCommentsSinceCount(
   return comments;
 }
 
-async function hasTrustedGitHubCommentRecords(params: {
+async function listTrustedGitHubCommentRecords(params: {
   octokit: Octokit;
   repository: ParsedRepositoryReference;
   comments: GitHubIssueCommentRecord[];
   originalPosterLogin?: string;
   maintainerCache: Map<string, boolean>;
-}): Promise<boolean> {
+}): Promise<GitHubIssueCommentRecord[]> {
   const originalPosterLogin = normalizeGitHubUserLogin(params.originalPosterLogin);
-  const unseenAuthors = new Set<string>();
+  const trusted: GitHubIssueCommentRecord[] = [];
+  const pending: Array<{ comment: GitHubIssueCommentRecord; authorLogin: string }> = [];
 
   for (const comment of params.comments) {
     const authorLogin = normalizeGitHubUserLogin(comment.authorLogin);
@@ -10037,7 +10089,8 @@ async function hasTrustedGitHubCommentRecords(params: {
     }
 
     if (originalPosterLogin && authorLogin === originalPosterLogin) {
-      return true;
+      trusted.push(comment);
+      continue;
     }
 
     const trustedAuthorStatus = cacheGitHubRepositoryTrustedAuthorStatusFromAssociation(
@@ -10047,44 +10100,55 @@ async function hasTrustedGitHubCommentRecords(params: {
       params.maintainerCache
     );
     if (trustedAuthorStatus === true) {
-      return true;
+      trusted.push(comment);
+      continue;
     }
     if (trustedAuthorStatus === false) {
       continue;
     }
 
-    unseenAuthors.add(authorLogin);
+    pending.push({ comment, authorLogin });
   }
 
-  for (const authorLogin of unseenAuthors) {
+  for (const entry of pending) {
     if (await isGitHubUserRepositoryMaintainer(
       params.octokit,
       params.repository,
-      authorLogin,
+      entry.authorLogin,
       params.maintainerCache
     )) {
-      return true;
+      trusted.push(entry.comment);
     }
   }
 
-  return false;
+  return trusted;
 }
 
-async function hasTrustedNewGitHubIssueComment(params: {
+async function hasTrustedGitHubCommentRecords(params: {
+  octokit: Octokit;
+  repository: ParsedRepositoryReference;
+  comments: GitHubIssueCommentRecord[];
+  originalPosterLogin?: string;
+  maintainerCache: Map<string, boolean>;
+}): Promise<boolean> {
+  return (await listTrustedGitHubCommentRecords(params)).length > 0;
+}
+
+async function listTrustedNewGitHubIssueComments(params: {
   octokit: Octokit;
   repository: ParsedRepositoryReference;
   githubIssue: GitHubIssueRecord;
   previousCommentCount?: number;
   currentCommentCount: number;
   maintainerCache: Map<string, boolean>;
-}): Promise<boolean> {
+}): Promise<GitHubIssueCommentRecord[]> {
   const normalizedPreviousCommentCount =
     typeof params.previousCommentCount === 'number' && params.previousCommentCount >= 0
       ? Math.floor(params.previousCommentCount)
       : params.currentCommentCount;
   const normalizedCurrentCommentCount = Math.max(0, Math.floor(params.currentCommentCount));
   if (normalizedCurrentCommentCount <= normalizedPreviousCommentCount) {
-    return false;
+    return [];
   }
 
   const newComments = await listNewGitHubIssueCommentsSinceCount(
@@ -10095,10 +10159,10 @@ async function hasTrustedNewGitHubIssueComment(params: {
     normalizedCurrentCommentCount
   );
   if (newComments.length === 0) {
-    return false;
+    return [];
   }
 
-  return hasTrustedGitHubCommentRecords({
+  return listTrustedGitHubCommentRecords({
     octokit: params.octokit,
     repository: params.repository,
     comments: newComments,
@@ -10200,14 +10264,20 @@ async function listTrustedNewLinkedPullRequestCommentSources(params: {
         previousCommentCount.topLevelCommentCount,
         currentCommentCount.topLevelCommentCount
       );
-      if (await hasTrustedGitHubCommentRecords({
+      const trustedTopLevelComments = await listTrustedGitHubCommentRecords({
         octokit: params.octokit,
         repository: pullRequestRepository,
         comments: newTopLevelComments,
         originalPosterLogin: params.originalPosterLogin,
         maintainerCache: params.maintainerCache
-      })) {
-        sources.push({ repositoryUrl, number: currentCommentCount.number, kind: 'top_level' });
+      });
+      if (trustedTopLevelComments.length > 0) {
+        sources.push({
+          repositoryUrl,
+          number: currentCommentCount.number,
+          kind: 'top_level',
+          trustedComments: trustedTopLevelComments
+        });
       }
     }
 
@@ -10219,14 +10289,20 @@ async function listTrustedNewLinkedPullRequestCommentSources(params: {
         previousCommentCount.reviewCommentCount,
         currentCommentCount.reviewCommentCount
       );
-      if (await hasTrustedGitHubCommentRecords({
+      const trustedReviewComments = await listTrustedGitHubCommentRecords({
         octokit: params.octokit,
         repository: pullRequestRepository,
         comments: newReviewComments,
         originalPosterLogin: params.originalPosterLogin,
         maintainerCache: params.maintainerCache
-      })) {
-        sources.push({ repositoryUrl, number: currentCommentCount.number, kind: 'review' });
+      });
+      if (trustedReviewComments.length > 0) {
+        sources.push({
+          repositoryUrl,
+          number: currentCommentCount.number,
+          kind: 'review',
+          trustedComments: trustedReviewComments
+        });
       }
     }
   }
@@ -15144,10 +15220,10 @@ async function synchronizePaperclipIssueStatuses(
 
       const previousCommentCount = importedIssue.lastSeenCommentCount;
       const hasNewIssueComments = snapshot.commentCount > (previousCommentCount ?? snapshot.commentCount);
-      const hasTrustedNewIssueComment =
+      const trustedNewIssueComments =
         paperclipIssue.status === 'backlog' || !hasNewIssueComments
-          ? false
-          : await hasTrustedNewGitHubIssueComment({
+          ? []
+          : await listTrustedNewGitHubIssueComments({
               octokit,
               repository,
               githubIssue,
@@ -15155,6 +15231,7 @@ async function synchronizePaperclipIssueStatuses(
               currentCommentCount: snapshot.commentCount,
               maintainerCache: repositoryMaintainerCache
             });
+      const hasTrustedNewIssueComment = trustedNewIssueComments.length > 0;
       let currentLinkedPullRequestCommentCounts = snapshot.linkedPullRequests.length === 0
         ? []
         : importedIssue.linkedPullRequestCommentCounts ?? [];
@@ -15408,7 +15485,9 @@ async function synchronizePaperclipIssueStatuses(
         repository,
         snapshot,
         hasTrustedNewComment,
-        maintainerAuthoredImportedIssue
+        maintainerAuthoredImportedIssue,
+        trustedNewIssueComments,
+        trustedNewPullRequestCommentSources: trustedNewLinkedPullRequestCommentSources
       });
 
       updateSyncFailureContext(syncFailureContext, {
@@ -22631,6 +22710,14 @@ async function listIssueInteractionEvents(
   const fromMs = Date.parse(range.from);
   const toMs = Date.parse(range.to);
 
+  // Some hosts ignore the scopeKind/scopeId filters on entities.list, so every
+  // page can contain the entire company-wide ledger. Rows belonging to other
+  // issues are filtered out below and must NOT count toward this issue's scan
+  // budget — otherwise any company with more than ISSUE_INTERACTION_MAX_SCAN_ROWS
+  // total events trips `scanTruncated` for every issue and the transition guard
+  // refuses all status updates (which also suppresses comment-driven wakeups).
+  const maxTotalFetchedRows = 50_000;
+  let totalFetchedRows = 0;
   outer: for (let offset = 0; ; ) {
     const page = await ctx.entities.list({
       entityType: ISSUE_INTERACTION_ENTITY_TYPE,
@@ -22640,14 +22727,19 @@ async function listIssueInteractionEvents(
       offset
     });
     for (const entry of page) {
+      totalFetchedRows += 1;
+      if (totalFetchedRows > maxTotalFetchedRows) {
+        scanTruncated = true;
+        break outer;
+      }
+      if (entry.scopeKind !== 'issue' || entry.scopeId !== paperclipIssueId) continue;
+      const raw = entry.data as Record<string, unknown> | null;
+      if (raw?.companyId !== companyId || raw?.paperclipIssueId !== paperclipIssueId) continue;
       if (scannedRows >= ISSUE_INTERACTION_MAX_SCAN_ROWS) {
         scanTruncated = true;
         break outer;
       }
       scannedRows += 1;
-      if (entry.scopeKind !== 'issue' || entry.scopeId !== paperclipIssueId) continue;
-      const raw = entry.data as Record<string, unknown> | null;
-      if (raw?.companyId !== companyId || raw?.paperclipIssueId !== paperclipIssueId) continue;
       try {
         const event = sanitizeIssueInteractionEvent(raw as unknown as IssueInteractionEvent);
         if (ledgerStartedAt === null || event.occurredAt < ledgerStartedAt) ledgerStartedAt = event.occurredAt;
