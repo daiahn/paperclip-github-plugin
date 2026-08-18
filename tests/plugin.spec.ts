@@ -587,12 +587,34 @@ test('trusted direct PR comment evidence preserves normalized PR identity and st
       {
         repositoryUrl: 'https://github.com/paperclipai/example-repo',
         number: 20,
-        kind: 'top_level'
+        kind: 'top_level',
+        trustedComments: [
+          {
+            id: 2001,
+            body: 'Please follow up',
+            url: 'https://github.com/paperclipai/example-repo/pull/20#issuecomment-2001',
+            authorLogin: 'pr-author',
+            authorAssociation: 'none',
+            createdAt: '2026-07-07T01:00:00.000Z',
+            updatedAt: '2026-07-07T01:00:00.000Z'
+          }
+        ]
       },
       {
         repositoryUrl: 'https://github.com/paperclipai/example-repo',
         number: 30,
-        kind: 'review'
+        kind: 'review',
+        trustedComments: [
+          {
+            id: 3001,
+            body: 'Thread follow-up',
+            url: 'https://github.com/paperclipai/example-repo/pull/30#discussion_r3001',
+            authorLogin: 'pr-author',
+            authorAssociation: 'none',
+            createdAt: '2026-07-07T01:00:00.000Z',
+            updatedAt: '2026-07-07T01:00:00.000Z'
+          }
+        ]
       }
     ]
   );
