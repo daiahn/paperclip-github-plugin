@@ -49,7 +49,8 @@ export const manifest: PaperclipPluginManifestV1 = {
     'api.routes.register',
     'http.outbound',
     'secrets.read-ref',
-    'agent.tools.register'
+    'agent.tools.register',
+    'webhooks.receive'
   ],
   instanceConfigSchema: {
     type: 'object',
@@ -85,9 +86,24 @@ export const manifest: PaperclipPluginManifestV1 = {
         additionalProperties: {
           type: 'boolean'
         }
+      },
+      deferManualSyncsToScheduler: {
+        type: 'boolean',
+        title: 'Defer Manual Syncs to the Scheduler',
+        description:
+          'Queue "Run sync" requests for the next scheduled job tick instead of running them inside the action invocation. Enable on hosts whose performAction RPC has a hard timeout that expires the invocation scope mid-sync. Disabled by default.',
+        default: false
       }
     }
   },
+  webhooks: [
+    {
+      endpointKey: 'github',
+      displayName: 'GitHub Events',
+      description:
+        'Receives GitHub issue, comment, pull request, and check events (HMAC-verified) and queues near-real-time targeted syncs.'
+    }
+  ],
   jobs: [
     {
       jobKey: 'sync.github-issues',

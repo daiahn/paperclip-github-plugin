@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -74,6 +74,124 @@ const COMMENT_MIRROR_REGISTRY_SCOPE = {
   scopeKind: 'instance' as const,
   stateKey: 'paperclip-github-plugin-comment-mirror-registry'
 };
+
+const MANUAL_SYNC_REQUEST_SCOPE = {
+  scopeKind: 'instance' as const,
+  stateKey: 'paperclip-github-plugin-manual-sync-request'
+};
+
+const WEBHOOK_STATE_SCOPE = {
+  scopeKind: 'instance' as const,
+  stateKey: 'paperclip-github-plugin-webhook-state'
+};
+
+const QUEUED_SYNC_MAX_REQUESTS = 20;
+const QUEUED_SYNC_MAX_TARGETED_RUNS = 5;
+const GITHUB_WEBHOOK_EVENTS = [
+  'issues',
+  'issue_comment',
+  'pull_request',
+  'pull_request_review',
+  'pull_request_review_comment',
+  'check_suite',
+  'check_run'
+] as const;
+
+interface QueuedSyncRequest {
+  requestedAt: string;
+  source: 'manual' | 'webhook';
+  paperclipApiBaseUrl?: string;
+  target?: ResolvedSyncTarget;
+  repositoryUrl?: string;
+}
+
+interface WebhookRegistration {
+  repositoryUrl: string;
+  hookId: number;
+}
+
+interface WebhookState {
+  secret?: string;
+  registrations: WebhookRegistration[];
+  updatedAt?: string;
+}
+
+function normalizeQueuedSyncRequests(value: unknown): QueuedSyncRequest[] {
+  if (!value || typeof value !== 'object') return [];
+  const raw = (value as { requests?: unknown }).requests;
+  if (!Array.isArray(raw)) return [];
+  const requests: QueuedSyncRequest[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const candidate = entry as Record<string, unknown>;
+    if (typeof candidate.requestedAt !== 'string') continue;
+    requests.push({
+      requestedAt: candidate.requestedAt,
+      source: candidate.source === 'webhook' ? 'webhook' : 'manual',
+      ...(typeof candidate.paperclipApiBaseUrl === 'string' ? { paperclipApiBaseUrl: candidate.paperclipApiBaseUrl } : {}),
+      ...(candidate.target && typeof candidate.target === 'object' ? { target: candidate.target as ResolvedSyncTarget } : {}),
+      ...(typeof candidate.repositoryUrl === 'string' ? { repositoryUrl: candidate.repositoryUrl } : {})
+    });
+  }
+  return requests;
+}
+
+async function enqueueSyncRequest(ctx: PluginSetupContext, request: QueuedSyncRequest): Promise<void> {
+  const existing = normalizeQueuedSyncRequests(await ctx.state.get(MANUAL_SYNC_REQUEST_SCOPE));
+  const next = [...existing, request].slice(-QUEUED_SYNC_MAX_REQUESTS);
+  await ctx.state.set(MANUAL_SYNC_REQUEST_SCOPE, { requests: next });
+}
+
+function resolveQueuedRepositoryTarget(
+  settings: GitHubSyncSettings,
+  repositoryUrl: string
+): ResolvedSyncTarget | undefined {
+  const wanted = getNormalizedMappingRepositoryUrl({ repositoryUrl });
+  const wantedName = wanted.split('/').pop() ?? '';
+  const nameMatches: ResolvedSyncTarget[] = [];
+  for (const mapping of settings.mappings) {
+    const companyId = normalizeCompanyId(mapping.companyId);
+    if (!companyId || !mapping.paperclipProjectId) continue;
+    const mapped = getNormalizedMappingRepositoryUrl(mapping);
+    const candidate: ResolvedSyncTarget = {
+      kind: 'project',
+      companyId,
+      projectId: mapping.paperclipProjectId,
+      repositoryUrl: mapping.repositoryUrl,
+      displayLabel: mapping.paperclipProjectName?.trim() || mapping.repositoryUrl
+    };
+    if (mapped === wanted) {
+      return candidate;
+    }
+    // Repository renames change the owner segment of webhook payloads while
+    // mappings keep the old slug (GitHub redirects keep them working). When
+    // exactly one mapping shares the repository name, treat it as the match.
+    if (wantedName && mapped.split('/').pop() === wantedName) {
+      nameMatches.push(candidate);
+    }
+  }
+  return nameMatches.length === 1 ? nameMatches[0] : undefined;
+}
+
+function normalizeWebhookState(value: unknown): WebhookState {
+  if (!value || typeof value !== 'object') return { registrations: [] };
+  const raw = value as Record<string, unknown>;
+  const registrations: WebhookRegistration[] = [];
+  if (Array.isArray(raw.registrations)) {
+    for (const entry of raw.registrations) {
+      if (!entry || typeof entry !== 'object') continue;
+      const candidate = entry as Record<string, unknown>;
+      if (typeof candidate.repositoryUrl === 'string' && typeof candidate.hookId === 'number') {
+        registrations.push({ repositoryUrl: candidate.repositoryUrl, hookId: candidate.hookId });
+      }
+    }
+  }
+  return {
+    registrations,
+    ...(typeof raw.secret === 'string' && raw.secret ? { secret: raw.secret } : {}),
+    ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {})
+  };
+}
 
 const REMOTE_ACTION_REGISTRY_SCOPE = {
   scopeKind: 'instance' as const,
@@ -612,6 +730,7 @@ interface GitHubSyncConfig {
   paperclipApiBaseUrl?: string;
   mirrorIssueCommentsToGitHub?: boolean;
   mirrorIssueCommentsToGitHubByCompanyId?: Record<string, boolean>;
+  deferManualSyncsToScheduler?: boolean;
 }
 
 type CompanyActivityMetricName =
@@ -5475,6 +5594,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
   const mirrorIssueCommentsToGitHub = typeof record.mirrorIssueCommentsToGitHub === 'boolean' ? record.mirrorIssueCommentsToGitHub : undefined;
   const mirrorIssueCommentsToGitHubByCompanyId = normalizeBooleanByCompanyId(record.mirrorIssueCommentsToGitHubByCompanyId);
+  const deferManualSyncsToScheduler = typeof record.deferManualSyncsToScheduler === 'boolean' ? record.deferManualSyncsToScheduler : undefined;
 
   return {
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
@@ -5485,7 +5605,8 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(paperclipBoardApiTokensByCompanyId ? { paperclipBoardApiTokensByCompanyId } : {}),
     ...(paperclipApiBaseUrl ? { paperclipApiBaseUrl } : {}),
     ...(mirrorIssueCommentsToGitHub === undefined ? {} : { mirrorIssueCommentsToGitHub }),
-    ...(mirrorIssueCommentsToGitHubByCompanyId ? { mirrorIssueCommentsToGitHubByCompanyId } : {})
+    ...(mirrorIssueCommentsToGitHubByCompanyId ? { mirrorIssueCommentsToGitHubByCompanyId } : {}),
+    ...(deferManualSyncsToScheduler === undefined ? {} : { deferManualSyncsToScheduler })
   };
 }
 
@@ -24871,11 +24992,157 @@ const plugin = definePlugin({
         ...(issueId ? { issueId } : {})
       });
 
+      // On hosts whose performAction RPC has a hard timeout, running a long
+      // sync inside the action invocation is fatal: the host expires the
+      // invocation scope mid-run and every subsequent worker→host call fails
+      // with "missing, expired, or unknown invocation scope". When the
+      // operator enables deferManualSyncsToScheduler, the action only queues
+      // the request; the next scheduled job tick (≤ the tick interval away)
+      // runs it at job scope, where proactive company authorization applies.
+      const runNowConfig = await getResolvedConfig(ctx, companyId);
+      if (runNowConfig.deferManualSyncsToScheduler === true) {
+        await enqueueSyncRequest(ctx, {
+          requestedAt: new Date().toISOString(),
+          source: 'manual',
+          ...(typeof paperclipApiBaseUrl === 'string' ? { paperclipApiBaseUrl } : {}),
+          ...(target ? { target } : {})
+        });
+        return {
+          ...currentSettings,
+          queuedForScheduler: true,
+          syncState: {
+            ...currentSettings.syncState,
+            message: 'Manual sync queued for the scheduler. Progress appears here as it runs.'
+          }
+        } as GitHubSyncSettings & { queuedForScheduler: true };
+      }
+
       return startSync(ctx, 'manual', {
         awaitCompletion: waitForCompletion,
         ...(typeof paperclipApiBaseUrl === 'string' ? { paperclipApiBaseUrl } : {}),
         ...(target ? { target } : {})
       });
+    });
+
+    ctx.actions.register('webhooks.status', async () => {
+      const state = normalizeWebhookState(await ctx.state.get(WEBHOOK_STATE_SCOPE));
+      return {
+        enabled: state.registrations.length > 0,
+        registrations: state.registrations,
+        secretConfigured: Boolean(state.secret),
+        events: [...GITHUB_WEBHOOK_EVENTS]
+      };
+    });
+
+    ctx.actions.register('webhooks.setup', async (input, actionContext) => {
+      const record = normalizeActionRecord(input, actionContext);
+      const companyId = normalizeCompanyId(typeof record.companyId === 'string' ? record.companyId : undefined);
+      const webhookUrl = typeof record.webhookUrl === 'string' ? record.webhookUrl.trim() : '';
+      if (!companyId) throw new Error('A company id is required to set up GitHub webhooks.');
+      if (!/^https?:\/\//.test(webhookUrl)) throw new Error('A public webhook URL is required to set up GitHub webhooks.');
+
+      const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
+      const companyMappings = settings.mappings.filter(
+        (mapping) => normalizeCompanyId(mapping.companyId) === companyId
+      );
+      if (companyMappings.length === 0) {
+        throw new Error('No repository mappings are configured for this company; nothing to register webhooks on.');
+      }
+
+      const state = normalizeWebhookState(await ctx.state.get(WEBHOOK_STATE_SCOPE));
+      const secret = state.secret ?? randomBytes(32).toString('hex');
+      const octokit = await createGitHubToolOctokit(ctx, companyId);
+      const registrations: WebhookRegistration[] = [];
+      const errors: string[] = [];
+
+      for (const mapping of companyMappings) {
+        const repository = parseRepositoryReference(mapping.repositoryUrl);
+        if (!repository) continue;
+        try {
+          const existing = await octokit.rest.repos.listWebhooks({
+            owner: repository.owner,
+            repo: repository.repo,
+            per_page: 100,
+            headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+          });
+          const match = existing.data.find((hook) => hook.config?.url === webhookUrl);
+          const hookConfig = { url: webhookUrl, content_type: 'json', secret };
+          if (match) {
+            await octokit.rest.repos.updateWebhook({
+              owner: repository.owner,
+              repo: repository.repo,
+              hook_id: match.id,
+              events: [...GITHUB_WEBHOOK_EVENTS],
+              active: true,
+              config: hookConfig,
+              headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+            });
+            registrations.push({ repositoryUrl: mapping.repositoryUrl, hookId: match.id });
+          } else {
+            const created = await octokit.rest.repos.createWebhook({
+              owner: repository.owner,
+              repo: repository.repo,
+              events: [...GITHUB_WEBHOOK_EVENTS],
+              active: true,
+              config: hookConfig,
+              headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+            });
+            registrations.push({ repositoryUrl: mapping.repositoryUrl, hookId: created.data.id });
+          }
+        } catch (error) {
+          const status = getErrorStatus(error);
+          errors.push(
+            `${mapping.repositoryUrl}: ${
+              status === 403 || status === 404
+                ? 'GitHub refused webhook administration — the GitHub App likely lacks the "Webhooks" repository permission (read & write). Grant it in the App settings and retry.'
+                : getErrorMessage(error)
+            }`
+          );
+        }
+      }
+
+      await ctx.state.set(WEBHOOK_STATE_SCOPE, {
+        secret,
+        registrations,
+        updatedAt: new Date().toISOString()
+      } satisfies WebhookState);
+
+      return { enabled: registrations.length > 0, registrations, errors };
+    });
+
+    ctx.actions.register('webhooks.teardown', async (input, actionContext) => {
+      const record = normalizeActionRecord(input, actionContext);
+      const companyId = normalizeCompanyId(typeof record.companyId === 'string' ? record.companyId : undefined);
+      if (!companyId) throw new Error('A company id is required to remove GitHub webhooks.');
+
+      const state = normalizeWebhookState(await ctx.state.get(WEBHOOK_STATE_SCOPE));
+      const octokit = await createGitHubToolOctokit(ctx, companyId);
+      const errors: string[] = [];
+
+      for (const registration of state.registrations) {
+        const repository = parseRepositoryReference(registration.repositoryUrl);
+        if (!repository) continue;
+        try {
+          await octokit.rest.repos.deleteWebhook({
+            owner: repository.owner,
+            repo: repository.repo,
+            hook_id: registration.hookId,
+            headers: { 'X-GitHub-Api-Version': GITHUB_API_VERSION }
+          });
+        } catch (error) {
+          if (getErrorStatus(error) !== 404) {
+            errors.push(`${registration.repositoryUrl}: ${getErrorMessage(error)}`);
+          }
+        }
+      }
+
+      await ctx.state.set(WEBHOOK_STATE_SCOPE, {
+        ...(state.secret ? { secret: state.secret } : {}),
+        registrations: [],
+        updatedAt: new Date().toISOString()
+      } satisfies WebhookState);
+
+      return { enabled: false, registrations: [], errors };
     });
 
     ctx.actions.register('sync.cancel', async () => {
@@ -24923,6 +25190,50 @@ const plugin = definePlugin({
 
     ctx.jobs.register('sync.github-issues', async (job) => {
       try {
+        // Queued manual/webhook syncs (deferManualSyncsToScheduler, GitHub
+        // webhooks) take priority over cadence gating: the operator or an
+        // external event explicitly asked for them, and this tick is the
+        // invocation-scope-safe place to run them. Requests without a target
+        // (or too many distinct targets) coalesce into one full sync.
+        const queuedRequests = normalizeQueuedSyncRequests(await ctx.state.get(MANUAL_SYNC_REQUEST_SCOPE));
+        if (queuedRequests.length > 0) {
+          await ctx.state.set(MANUAL_SYNC_REQUEST_SCOPE, { requests: [] });
+          const paperclipApiBaseUrl = queuedRequests
+            .map((request) => request.paperclipApiBaseUrl)
+            .find((value): value is string => typeof value === 'string');
+          const targeted = new Map<string, ResolvedSyncTarget>();
+          let needsFullSync = false;
+          for (const request of queuedRequests) {
+            let target = request.target;
+            if (!target && request.repositoryUrl) {
+              target = resolveQueuedRepositoryTarget(
+                normalizeSettings(await ctx.state.get(SETTINGS_SCOPE)),
+                request.repositoryUrl
+              );
+            }
+            if (target) {
+              targeted.set(JSON.stringify([target.kind, target.companyId, target.projectId, target.issueId]), target);
+            } else {
+              needsFullSync = true;
+            }
+          }
+          if (needsFullSync || targeted.size > QUEUED_SYNC_MAX_TARGETED_RUNS) {
+            await startSync(ctx, 'manual', {
+              awaitCompletion: true,
+              ...(paperclipApiBaseUrl ? { paperclipApiBaseUrl } : {})
+            });
+          } else {
+            for (const target of targeted.values()) {
+              await startSync(ctx, 'manual', {
+                awaitCompletion: true,
+                ...(paperclipApiBaseUrl ? { paperclipApiBaseUrl } : {}),
+                target
+              });
+            }
+          }
+          return;
+        }
+
         const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
         const trigger = job.trigger === 'retry' ? 'retry' : 'schedule';
         const scheduledTargets = await listScheduledSyncTargets(ctx, settings);
@@ -24958,6 +25269,55 @@ const plugin = definePlugin({
         }
       }
     });
+  },
+  async onWebhook(input) {
+    if (!pluginRuntimeContext) return;
+    const ctx = pluginRuntimeContext;
+    if (input.endpointKey !== 'github') return;
+
+    const readHeader = (name: string): string => {
+      for (const [key, value] of Object.entries(input.headers ?? {})) {
+        if (key.toLowerCase() === name) {
+          return Array.isArray(value) ? String(value[0] ?? '') : String(value ?? '');
+        }
+      }
+      return '';
+    };
+
+    const state = normalizeWebhookState(await ctx.state.get(WEBHOOK_STATE_SCOPE));
+    if (!state.secret) {
+      ctx.logger.warn('GitHub webhook delivery received but no webhook secret is configured; ignoring.', {
+        requestId: input.requestId
+      });
+      return;
+    }
+
+    const provided = readHeader('x-hub-signature-256').trim();
+    const expected = `sha256=${createHmac('sha256', state.secret).update(input.rawBody, 'utf8').digest('hex')}`;
+    const providedBytes = Buffer.from(provided, 'utf8');
+    const expectedBytes = Buffer.from(expected, 'utf8');
+    if (providedBytes.length !== expectedBytes.length || !timingSafeEqual(providedBytes, expectedBytes)) {
+      ctx.logger.warn('GitHub webhook signature mismatch; delivery ignored.', { requestId: input.requestId });
+      return;
+    }
+
+    const event = readHeader('x-github-event');
+    if (!(GITHUB_WEBHOOK_EVENTS as readonly string[]).includes(event)) {
+      return; // ping and other undeclared events acknowledge silently
+    }
+
+    const payload = input.parsedBody as { repository?: { full_name?: unknown } } | undefined;
+    const fullName = payload?.repository?.full_name;
+    if (typeof fullName !== 'string' || !fullName.includes('/')) {
+      return;
+    }
+
+    await enqueueSyncRequest(ctx, {
+      requestedAt: new Date().toISOString(),
+      source: 'webhook',
+      repositoryUrl: `https://github.com/${fullName}`
+    });
+    ctx.logger.info('GitHub webhook queued a targeted sync.', { event, repository: fullName });
   },
   async onApiRequest(input) {
     if (!pluginRuntimeContext) {

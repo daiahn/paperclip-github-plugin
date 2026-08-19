@@ -5874,6 +5874,22 @@ async function syncTrustedPaperclipApiBaseUrl(pluginId: string | null, companyId
   return paperclipApiBaseUrl;
 }
 
+async function kickSyncSchedulerIfQueued(pluginId: string | null, result: unknown): Promise<void> {
+  if (!result || typeof result !== 'object' || (result as { queuedForScheduler?: unknown }).queuedForScheduler !== true) {
+    return;
+  }
+  try {
+    const resolvedPluginId = await resolveCurrentPluginId(pluginId);
+    if (!resolvedPluginId) return;
+    const jobs = await fetchJson<Array<{ id: string; jobKey: string }> | null>(`/api/plugins/${resolvedPluginId}/jobs`);
+    const syncJob = (jobs ?? []).find((job) => job && job.jobKey === 'sync.github-issues');
+    if (!syncJob) return;
+    await fetchJson(`/api/plugins/${resolvedPluginId}/jobs/${syncJob.id}/trigger`, { method: 'POST' });
+  } catch {
+    // Best effort: the scheduler tick picks the queued request up on its own.
+  }
+}
+
 function formatDate(value?: string, fallback = 'Never'): string {
   if (!value) {
     return fallback;
@@ -11200,6 +11216,69 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
   const [runningSync, setRunningSync] = useState(false);
   const [cancellingSync, setCancellingSync] = useState(false);
   const [manualSyncRequestError, setManualSyncRequestError] = useState<string | null>(null);
+  const webhooksStatusAction = usePluginAction('webhooks.status');
+  const webhooksSetupAction = usePluginAction('webhooks.setup');
+  const webhooksTeardownAction = usePluginAction('webhooks.teardown');
+  const [webhooksEnabled, setWebhooksEnabled] = useState<boolean | null>(null);
+  const [webhooksBusy, setWebhooksBusy] = useState(false);
+  const [webhooksMessage, setWebhooksMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const status = await webhooksStatusAction({}) as { enabled?: boolean };
+        if (!cancelled) setWebhooksEnabled(Boolean(status?.enabled));
+      } catch {
+        if (!cancelled) setWebhooksEnabled(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handleToggleWebhooks(): Promise<void> {
+    if (!hostContext.companyId) {
+      setWebhooksMessage('Open a company to manage its GitHub webhooks.');
+      return;
+    }
+    setWebhooksBusy(true);
+    setWebhooksMessage(null);
+    try {
+      if (webhooksEnabled) {
+        const result = await webhooksTeardownAction({ companyId: hostContext.companyId }) as { errors?: string[] };
+        setWebhooksEnabled(false);
+        setWebhooksMessage(
+          (result?.errors?.length ?? 0) > 0
+            ? `Removed with warnings: ${(result.errors ?? []).join('; ')}`
+            : 'GitHub webhooks removed. Syncs fall back to the schedule cadence.'
+        );
+      } else {
+        const resolvedPluginId = await resolveCurrentPluginId(pluginIdFromLocation);
+        const origin = getPaperclipApiBrowserOrigin();
+        if (!resolvedPluginId || !origin) {
+          throw new Error('Could not resolve the public webhook URL for this plugin.');
+        }
+        const webhookUrl = `${origin}/api/plugins/${resolvedPluginId}/webhooks/github`;
+        const result = await webhooksSetupAction({ companyId: hostContext.companyId, webhookUrl }) as {
+          enabled?: boolean;
+          errors?: string[];
+        };
+        setWebhooksEnabled(Boolean(result?.enabled));
+        setWebhooksMessage(
+          (result?.errors?.length ?? 0) > 0
+            ? `Webhook setup finished with warnings: ${(result.errors ?? []).join('; ')}`
+            : 'GitHub webhooks registered on all mapped repositories — changes now sync within about a minute of the GitHub event.'
+        );
+      }
+    } catch (error) {
+      setWebhooksMessage(getActionErrorMessage(error, 'Webhook operation failed.'));
+    } finally {
+      setWebhooksBusy(false);
+    }
+  }
   const [scheduleFrequencyDraft, setScheduleFrequencyDraft] = useState(String(DEFAULT_SCHEDULE_FREQUENCY_MINUTES));
   const [paperclipApiBaseUrlDraft, setPaperclipApiBaseUrlDraft] = useState('');
   const [ignoredAuthorsDraft, setIgnoredAuthorsDraft] = useState(DEFAULT_ADVANCED_SETTINGS.ignoredIssueAuthorUsernames.join(', '));
@@ -12319,6 +12398,7 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
         ...(hostContext.companyId ? { companyId: hostContext.companyId } : {}),
         ...(trustedPaperclipApiBaseUrl ? { paperclipApiBaseUrl: trustedPaperclipApiBaseUrl } : {})
       }) as GitHubSyncSettings;
+      await kickSyncSchedulerIfQueued(pluginIdFromLocation, result);
 
       setForm((current) => ({
         ...current,
@@ -13140,6 +13220,31 @@ export function GitHubSyncSettingsPage(): React.JSX.Element {
                 <div className="ghsync__section-footer">
                   <div className="ghsync__button-row">
                     <button
+                      type="button"
+                      className={getPluginActionClassName({ variant: webhooksEnabled ? 'danger' : 'secondary' })}
+                      onClick={handleToggleWebhooks}
+                      disabled={!hasCompanyContext || webhooksBusy}
+                    >
+                      <LoadingButtonContent
+                        busy={webhooksBusy}
+                        label={webhooksEnabled ? 'Disable GitHub webhooks' : 'Enable GitHub webhooks'}
+                        busyLabel={webhooksEnabled ? 'Removing…' : 'Registering…'}
+                      />
+                    </button>
+                    <span>
+                      {webhooksEnabled === null
+                        ? 'Webhook status unknown.'
+                        : webhooksEnabled
+                          ? 'GitHub events trigger targeted syncs in near real time.'
+                          : 'Without webhooks, changes wait for the schedule cadence.'}
+                    </span>
+                  </div>
+                  {webhooksMessage ? <p>{webhooksMessage}</p> : null}
+                </div>
+
+                <div className="ghsync__section-footer">
+                  <div className="ghsync__button-row">
+                    <button
                       type="submit"
                       className={getPluginActionClassName({ variant: 'primary' })}
                       disabled={!canSaveSetup}
@@ -13472,6 +13577,7 @@ export function GitHubSyncDashboardWidget(): React.JSX.Element {
         ...(hostContext.companyId ? { companyId: hostContext.companyId } : {}),
         ...(trustedPaperclipApiBaseUrl ? { paperclipApiBaseUrl: trustedPaperclipApiBaseUrl } : {})
       }) as GitHubSyncSettings;
+      await kickSyncSchedulerIfQueued(pluginIdFromLocation, result);
       const nextSyncState = result.syncState ?? EMPTY_SETTINGS.syncState;
       setManualSyncRequestError(null);
 
@@ -14480,6 +14586,7 @@ function useGitHubSyncButtonController(props: {
       }) as {
         syncState?: SyncRunState;
       };
+      await kickSyncSchedulerIfQueued(pluginIdFromLocation, result);
       const nextSyncState = result.syncState ?? EMPTY_SETTINGS.syncState;
       setSyncStateOverride(nextSyncState);
 
