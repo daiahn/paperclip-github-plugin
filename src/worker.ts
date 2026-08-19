@@ -103,6 +103,8 @@ interface QueuedSyncRequest {
   paperclipApiBaseUrl?: string;
   target?: ResolvedSyncTarget;
   repositoryUrl?: string;
+  githubNumber?: number;
+  githubNumberKind?: 'issue' | 'pull_request';
 }
 
 interface WebhookRegistration {
@@ -130,7 +132,11 @@ function normalizeQueuedSyncRequests(value: unknown): QueuedSyncRequest[] {
       source: candidate.source === 'webhook' ? 'webhook' : 'manual',
       ...(typeof candidate.paperclipApiBaseUrl === 'string' ? { paperclipApiBaseUrl: candidate.paperclipApiBaseUrl } : {}),
       ...(candidate.target && typeof candidate.target === 'object' ? { target: candidate.target as ResolvedSyncTarget } : {}),
-      ...(typeof candidate.repositoryUrl === 'string' ? { repositoryUrl: candidate.repositoryUrl } : {})
+      ...(typeof candidate.repositoryUrl === 'string' ? { repositoryUrl: candidate.repositoryUrl } : {}),
+      ...(typeof candidate.githubNumber === 'number' && candidate.githubNumber > 0 ? { githubNumber: candidate.githubNumber } : {}),
+      ...(candidate.githubNumberKind === 'issue' || candidate.githubNumberKind === 'pull_request'
+        ? { githubNumberKind: candidate.githubNumberKind }
+        : {})
     });
   }
   return requests;
@@ -171,6 +177,48 @@ function resolveQueuedRepositoryTarget(
     }
   }
   return nameMatches.length === 1 ? nameMatches[0] : undefined;
+}
+
+function repositoryUrlsRefersToSameRepo(left: string, right: string): boolean {
+  const a = getNormalizedMappingRepositoryUrl({ repositoryUrl: left });
+  const b = getNormalizedMappingRepositoryUrl({ repositoryUrl: right });
+  if (a === b) return true;
+  // Tolerate repository renames: same repo name, different owner segment.
+  const aName = a.split('/').pop();
+  return Boolean(aName) && aName === b.split('/').pop();
+}
+
+function resolveQueuedIssueTarget(
+  settings: GitHubSyncSettings,
+  issueLinks: GitHubIssueLinkRecord[],
+  repositoryUrl: string,
+  githubNumber: number,
+  kind: 'issue' | 'pull_request'
+): ResolvedSyncTarget | undefined {
+  for (const link of issueLinks) {
+    if (!repositoryUrlsRefersToSameRepo(link.data.repositoryUrl, repositoryUrl)) continue;
+    // A comment on a pull request arrives as `issue_comment` carrying the PR's
+    // number in `issue.number`, so the declared kind is only a hint — match the
+    // number against both the linked GitHub issue and its linked PRs.
+    void kind;
+    const matchesIssue = link.data.githubIssueNumber === githubNumber;
+    const matchesPullRequest = (link.data.linkedPullRequestNumbers ?? []).includes(githubNumber);
+    if (!matchesIssue && !matchesPullRequest) continue;
+    const companyId = normalizeCompanyId(link.data.companyId);
+    if (!companyId) continue;
+    return {
+      kind: 'issue',
+      companyId,
+      ...(link.data.paperclipProjectId ? { projectId: link.data.paperclipProjectId } : {}),
+      issueId: link.paperclipIssueId,
+      repositoryUrl: link.data.repositoryUrl,
+      githubIssueId: link.data.githubIssueId,
+      githubIssueNumber: link.data.githubIssueNumber,
+      githubIssueUrl: link.data.githubIssueUrl,
+      displayLabel: `issue #${link.data.githubIssueNumber}`
+    };
+  }
+  return undefined;
 }
 
 function normalizeWebhookState(value: unknown): WebhookState {
@@ -9874,32 +9922,54 @@ async function getGitHubPullRequestStatusSnapshot(
   }
 
   const loadSnapshotPromise = (async () => {
-    const [reviewThreadSummary, ciSnapshot] = await Promise.all([
-      options?.reviewThreadSummary
-        ?? getOrLoadCachedGitHubPullRequestReviewThreadSummary(octokit, repository, pullRequestNumber),
-      options?.ciState
-        && options.mergeability !== undefined
-        && options.mergeStateStatus !== undefined
-        && options.reviewDecision !== undefined
-        ? {
-            ciState: options.ciState,
-            mergeability: options.mergeability,
-            mergeStateStatus: options.mergeStateStatus,
-            reviewDecision: options.reviewDecision
-          }
-        : getGitHubPullRequestCiSnapshot(octokit, repository, pullRequestNumber)
-    ]);
+    try {
+      const [reviewThreadSummary, ciSnapshot] = await Promise.all([
+        options?.reviewThreadSummary
+          ?? getOrLoadCachedGitHubPullRequestReviewThreadSummary(octokit, repository, pullRequestNumber),
+        options?.ciState
+          && options.mergeability !== undefined
+          && options.mergeStateStatus !== undefined
+          && options.reviewDecision !== undefined
+          ? {
+              ciState: options.ciState,
+              mergeability: options.mergeability,
+              mergeStateStatus: options.mergeStateStatus,
+              reviewDecision: options.reviewDecision
+            }
+          : getGitHubPullRequestCiSnapshot(octokit, repository, pullRequestNumber)
+      ]);
 
-    return cacheGitHubPullRequestStatusSnapshot(repository, {
-      number: pullRequestNumber,
-      repositoryUrl: repository.url,
-      ...('headSha' in ciSnapshot && ciSnapshot.headSha ? { headSha: ciSnapshot.headSha } : {}),
-      hasUnresolvedReviewThreads: reviewThreadSummary.unresolvedReviewThreads > 0,
-      ciState: ciSnapshot.ciState,
-      mergeability: ciSnapshot.mergeability,
-      mergeStateStatus: ciSnapshot.mergeStateStatus,
-      reviewDecision: ciSnapshot.reviewDecision
-    });
+      return cacheGitHubPullRequestStatusSnapshot(repository, {
+        number: pullRequestNumber,
+        repositoryUrl: repository.url,
+        ...('headSha' in ciSnapshot && ciSnapshot.headSha ? { headSha: ciSnapshot.headSha } : {}),
+        hasUnresolvedReviewThreads: reviewThreadSummary.unresolvedReviewThreads > 0,
+        ciState: ciSnapshot.ciState,
+        mergeability: ciSnapshot.mergeability,
+        mergeStateStatus: ciSnapshot.mergeStateStatus,
+        reviewDecision: ciSnapshot.reviewDecision
+      });
+    } catch (error) {
+      // A permission gap (e.g. the GitHub App lacking Actions/Checks read makes
+      // the statusCheckRollup traversal 403 with "Resource not accessible by
+      // integration") must not abort the whole per-issue sync pass — that also
+      // suppresses trusted-comment detection and agent wakeups. Degrade to a
+      // conservative snapshot: CI reads as unfinished and review threads as
+      // unresolved, so no gate can advance a PR on missing data, while comment
+      // detection and status routing continue.
+      if (getErrorStatus(error) === 403 || getErrorMessage(error).includes('Resource not accessible')) {
+        return cacheGitHubPullRequestStatusSnapshot(repository, {
+          number: pullRequestNumber,
+          repositoryUrl: repository.url,
+          hasUnresolvedReviewThreads: true,
+          ciState: 'unfinished',
+          mergeability: 'unknown',
+          mergeStateStatus: 'unknown',
+          reviewDecision: 'unknown'
+        });
+      }
+      throw error;
+    }
   })();
   activeGitHubPullRequestStatusSnapshotPromiseCache.set(cacheKey, loadSnapshotPromise);
 
@@ -25203,13 +25273,28 @@ const plugin = definePlugin({
             .find((value): value is string => typeof value === 'string');
           const targeted = new Map<string, ResolvedSyncTarget>();
           let needsFullSync = false;
+          const drainSettings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
+          let cachedIssueLinks: GitHubIssueLinkRecord[] | null = null;
           for (const request of queuedRequests) {
             let target = request.target;
-            if (!target && request.repositoryUrl) {
-              target = resolveQueuedRepositoryTarget(
-                normalizeSettings(await ctx.state.get(SETTINGS_SCOPE)),
-                request.repositoryUrl
+            if (!target && request.repositoryUrl && request.githubNumber) {
+              if (cachedIssueLinks === null) {
+                try {
+                  cachedIssueLinks = await listGitHubIssueLinkRecords(ctx);
+                } catch {
+                  cachedIssueLinks = [];
+                }
+              }
+              target = resolveQueuedIssueTarget(
+                drainSettings,
+                cachedIssueLinks,
+                request.repositoryUrl,
+                request.githubNumber,
+                request.githubNumberKind ?? 'issue'
               );
+            }
+            if (!target && request.repositoryUrl) {
+              target = resolveQueuedRepositoryTarget(drainSettings, request.repositoryUrl);
             }
             if (target) {
               targeted.set(JSON.stringify([target.kind, target.companyId, target.projectId, target.issueId]), target);
@@ -25306,18 +25391,56 @@ const plugin = definePlugin({
       return; // ping and other undeclared events acknowledge silently
     }
 
-    const payload = input.parsedBody as { repository?: { full_name?: unknown } } | undefined;
+    const payload = input.parsedBody as {
+      repository?: { full_name?: unknown };
+      issue?: { number?: unknown };
+      pull_request?: { number?: unknown };
+      check_suite?: { pull_requests?: Array<{ number?: unknown }> };
+      check_run?: { pull_requests?: Array<{ number?: unknown }> };
+    } | undefined;
     const fullName = payload?.repository?.full_name;
     if (typeof fullName !== 'string' || !fullName.includes('/')) {
       return;
     }
 
+    // check_run deliveries are per-job noise; check_suite carries the same PR
+    // association once per suite, so only the suite is considered.
+    if (event === 'check_run') {
+      return;
+    }
+
+    // Surgical scope: the payload names the exact issue or pull request, so
+    // queue an item-level request the drain step resolves to a single-issue
+    // sync target. A check_suite without an associated PR (e.g. a push to a
+    // branch with no open PR) is not actionable — drop it instead of falling
+    // back to a heavyweight project-wide sync.
+    const toNumber = (value: unknown): number | undefined =>
+      typeof value === 'number' && value > 0 ? Math.floor(value) : undefined;
+    const issueNumber = toNumber(payload?.issue?.number);
+    const pullRequestNumber =
+      toNumber(payload?.pull_request?.number)
+      ?? toNumber(payload?.check_suite?.pull_requests?.[0]?.number);
+    if (event === 'check_suite' && pullRequestNumber === undefined) {
+      return;
+    }
+    const githubNumber =
+      issueNumber !== undefined
+        ? { githubNumber: issueNumber, githubNumberKind: 'issue' as const }
+        : pullRequestNumber !== undefined
+          ? { githubNumber: pullRequestNumber, githubNumberKind: 'pull_request' as const }
+          : {};
+
     await enqueueSyncRequest(ctx, {
       requestedAt: new Date().toISOString(),
       source: 'webhook',
-      repositoryUrl: `https://github.com/${fullName}`
+      repositoryUrl: `https://github.com/${fullName}`,
+      ...githubNumber
     });
-    ctx.logger.info('GitHub webhook queued a targeted sync.', { event, repository: fullName });
+    ctx.logger.info('GitHub webhook queued a targeted sync.', {
+      event,
+      repository: fullName,
+      ...('githubNumber' in githubNumber ? githubNumber : {})
+    });
   },
   async onApiRequest(input) {
     if (!pluginRuntimeContext) {
